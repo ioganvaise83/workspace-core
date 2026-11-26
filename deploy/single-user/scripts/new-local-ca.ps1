@@ -121,9 +121,39 @@ authorityKeyIdentifier=keyid,issuer
     & $openssl req -new -key $key -subj "/CN=$DnsName" -out $csr 2>$null
     if ($LASTEXITCODE -ne 0) { throw "openssl req failed for $DnsName" }
 
-    & $openssl x509 -req -in $csr -CA $caCrt -CAkey $caKey -CAcreateserial `
-        -out $crt -days $ValidityDays -sha256 -extfile $ext 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "openssl x509 failed for $DnsName" }
+    # OpenSSL writes informational messages to stderr.
+    # Capture stdout and stderr separately, then check the exit code.
+    $stdoutFile = [System.IO.Path]::GetTempFileName()
+    $stderrFile = [System.IO.Path]::GetTempFileName()
+
+    try {
+        $process = Start-Process `
+            -FilePath $openssl `
+            -ArgumentList @(
+                'x509', '-req',
+                '-in', "`"$csr`"",
+                '-CA', "`"$caCrt`"",
+                '-CAkey', "`"$caKey`"",
+                '-CAcreateserial',
+                '-out', "`"$crt`"",
+                '-days', "$ValidityDays",
+                '-sha256',
+                '-extfile', "`"$ext`""
+            ) `
+            -Wait `
+            -PassThru `
+            -NoNewWindow `
+            -RedirectStandardOutput $stdoutFile `
+            -RedirectStandardError $stderrFile
+
+        if ($process.ExitCode -ne 0) {
+            $details = Get-Content $stderrFile -Raw
+            throw "openssl x509 failed for $DnsName (exit code $($process.ExitCode)): $details"
+        }
+    }
+    finally {
+        Remove-Item $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
+    }
 
     Remove-Item $csr, $ext -Force -ErrorAction SilentlyContinue
     # The private key must not be world-readable. On Windows the ACL inherits from

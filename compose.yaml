@@ -85,6 +85,10 @@ services:
       - --patch
       - /opt/deepseek-harness/web.cordis.patch.yml
       - --no-open
+      - --public-url
+      - https://dsh.local/
+      - --trusted-host
+      - dsh.local
     depends_on:
       # Only ordering: the token must exist before either container reads it.
       # No health conditions on purpose — the harness must start even when Gmail
