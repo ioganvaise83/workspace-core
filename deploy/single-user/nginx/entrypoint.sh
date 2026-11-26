@@ -18,9 +18,14 @@
 set -eu
 
 TEMPLATE=/etc/nginx/templates/nginx.conf.template
-RENDERED=/etc/nginx/nginx.conf
+# Every path this script WRITES must live on a tmpfs mount, because the container
+# runs with `read_only: true`. Writing next to the template used to fail with
+# "Read-only file system" and crash-loop nginx, so the rendered config, the secret
+# include and the pid file all go under /run/dsh (tmpfs) and nginx is pointed at
+# that file with -c.
+RENDERED=/run/dsh/nginx.conf
 SECRET_FILE=${GATEWAY_PROXY_SHARED_SECRET_FILE:-/run/secrets/gateway-proxy-shared-secret}
-SECRET_INCLUDE=/etc/nginx/dsh/gateway-secret.conf
+SECRET_INCLUDE=/run/dsh/gateway-secret.conf
 
 log() { printf 'nginx-entrypoint: %s\n' "$*" >&2; }
 die() { printf 'nginx-entrypoint: fatal: %s\n' "$*" >&2; exit 78; }
@@ -45,7 +50,7 @@ if [ ${#SECRET} -lt 32 ]; then
   die "gateway shared secret must be at least 32 characters, got ${#SECRET}"
 fi
 
-mkdir -p /etc/nginx/dsh
+mkdir -p /run/dsh
 umask 077
 printf 'set $dsh_gateway_secret "%s";\n' "$SECRET" > "$SECRET_INCLUDE"
 chmod 600 "$SECRET_INCLUDE"
@@ -53,28 +58,40 @@ chmod 600 "$SECRET_INCLUDE"
 # --- required variables ----------------------------------------------------
 # Validate before rendering: envsubst silently substitutes an empty string for a
 # missing variable, which would produce a config that parses and binds nowhere.
+#
+# DSH_HSTS_DIRECTIVE is deliberately NOT in this list. An empty value is the
+# normal, safe state ("no HSTS yet"), and treating it as missing made the
+# container refuse to start with a requirement the operator could not satisfy
+# without enabling HSTS before HTTPS was ever verified.
 for name in OAUTH2_PROXY_UPSTREAM DSH_GATEWAY_UPSTREAM DSH_HOSTNAME \
-            NGINX_HTTP_PORT NGINX_HTTPS_PORT NGINX_CLIENT_MAX_BODY DSH_HSTS_DIRECTIVE; do
+            NGINX_HTTP_PORT NGINX_HTTPS_PORT NGINX_CLIENT_MAX_BODY; do
   eval "value=\${$name-}"
-  [ -n "${value}" ] || die "required variable $name is empty (DSH_HSTS_DIRECTIVE may be an empty line marker)"
+  [ -n "${value}" ] || die "required variable $name is empty"
+done
+
+# Ports must be numeric: a typo would reach the listen directive and produce a
+# confusing "invalid port" from nginx instead of a clear message here.
+for name in NGINX_HTTP_PORT NGINX_HTTPS_PORT; do
+  eval "value=\${$name}"
+  case "$value" in
+    ''|*[!0-9]*) die "$name must be numeric, got '$value'" ;;
+  esac
 done
 
 # The header-hygiene include must be mounted. Without it every proxying location
 # fails to start, which is the desired fail-closed behaviour, but the message
 # should say why rather than emitting a bare include error.
-[ -r /etc/nginx/dsh/proxy-hygiene.conf ] || die "missing /etc/nginx/dsh/proxy-hygiene.conf (mount deploy/single-user/nginx/proxy-hygiene.conf)"
+[ -r /etc/nginx/proxy-hygiene.conf ] || die "missing /etc/nginx/proxy-hygiene.conf (mount deploy/single-user/nginx/proxy-hygiene.conf)"
 
-# DSH_HSTS_DIRECTIVE is intentionally allowed to be a single space meaning "no
-# HSTS yet"; normalise it so the rendered file stays readable.
-mkdir -p /etc/nginx/dsh
-
+# HSTS is opt-in. An unset or empty value renders as a blank line, which nginx
+# accepts, so "not configured" and "deliberately off" behave identically.
 envsubst '${OAUTH2_PROXY_UPSTREAM} ${DSH_GATEWAY_UPSTREAM} ${DSH_HOSTNAME} ${NGINX_HTTP_PORT} ${NGINX_HTTPS_PORT} ${NGINX_CLIENT_MAX_BODY} ${DSH_HSTS_DIRECTIVE}' \
   < "$TEMPLATE" > "$RENDERED"
 
 # --- validate --------------------------------------------------------------
-if ! nginx -t 2>&1 | sed 's/^/nginx-entrypoint: /' >&2; then
+if ! nginx -t -c "$RENDERED" 2>&1 | sed 's/^/nginx-entrypoint: /' >&2; then
   die 'rendered configuration failed validation'
 fi
 
 log 'configuration valid; starting nginx'
-exec nginx -g 'daemon off;'
+exec nginx -c "$RENDERED" -g 'daemon off;'

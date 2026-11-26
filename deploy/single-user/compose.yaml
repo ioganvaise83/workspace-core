@@ -27,7 +27,7 @@ services:
   # nginx: the only published surface. TLS terminates here.
   # -------------------------------------------------------------------------
   nginx:
-    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97c3
+    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/usr/local/bin/nginx-entrypoint.sh"]
     # The bind above pins the listening address to one concrete interface. With
@@ -51,7 +51,7 @@ services:
       - ./nginx/entrypoint.sh:/usr/local/bin/nginx-entrypoint.sh:ro
       # Header hygiene, included by every proxying location. Mounted read-only
       # where the template expects it; the entrypoint validates that it exists.
-      - ./nginx/proxy-hygiene.conf:/etc/nginx/dsh/proxy-hygiene.conf:ro
+      - ./nginx/proxy-hygiene.conf:/etc/nginx/proxy-hygiene.conf:ro
       # TLS material lives outside Git on the host, read-only.
       - ${TLS_DIR:?set TLS_DIR in .env}:/etc/nginx/tls:ro
     secrets:
@@ -65,8 +65,16 @@ services:
       - edge
     read_only: true
     tmpfs:
+      # The root filesystem is read-only. Everything nginx writes at start-up must
+      # land on a tmpfs or the container crash-loops:
+      #   /run/dsh            rendered config + the gateway-secret include
+      #   /run                nginx.pid
+      #   /var/cache/nginx    proxy temp buffers
+      #   /var/log/nginx      kept for image compatibility; logs go to stdout
+      - /run/dsh:size=4m,mode=0700
+      - /run:size=8m
       - /var/cache/nginx:size=32m
-      - /var/run:size=8m
+      - /var/log/nginx:size=8m
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -172,10 +180,23 @@ services:
         max-file: "3"
 
 networks:
-  # Browser-facing leg: nginx, oauth2-proxy, gateway. Nothing else.
+  # Browser-facing leg: nginx, oauth2-proxy, gateway, and Keycloak (which the
+  # identity lab overlay attaches with the `keycloak.local` alias).
+  #
+  # `external: true` is REQUIRED, not cosmetic. This network is shared by two
+  # independent compose projects, so neither may own it: whoever ran `up` first
+  # would create it with its own compose labels, and the other project would then
+  # refuse to start with
+  #   "network personal-ai-edge was found but has incorrect label
+  #    com.docker.compose.network set to "" (expected: "edge")"
+  # which is exactly what happened. Declaring it external tells Compose to join it
+  # and never to create, relabel, or delete it.
+  #
+  # Create it once, before the first start:
+  #   docker network create personal-ai-edge
   edge:
     name: ${EDGE_NETWORK:-personal-ai-edge}
-    driver: bridge
+    external: true
   # Application leg: gateway + the existing Harness. Declared external because
   # the Harness compose project owns its network; this overlay only joins it.
   app:

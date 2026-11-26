@@ -3,7 +3,6 @@
   "enabled": true,
   "displayName": "Personal AI Workspace",
   "displayNameHtml": "<strong>Personal AI Workspace</strong>",
-
   "sslRequired": "external",
   "registrationAllowed": false,
   "registrationEmailAsUsername": false,
@@ -13,7 +12,6 @@
   "duplicateEmailsAllowed": false,
   "rememberMe": false,
   "verifyEmail": false,
-
   "bruteForceProtected": true,
   "permanentLockout": false,
   "maxFailureWaitSeconds": 900,
@@ -22,7 +20,6 @@
   "quickLoginCheckMilliSeconds": 1000,
   "maxDeltaTimeSeconds": 43200,
   "failureFactor": 5,
-
   "accessTokenLifespan": 300,
   "accessTokenLifespanForImplicitFlow": 900,
   "ssoSessionIdleTimeout": 1800,
@@ -30,10 +27,8 @@
   "offlineSessionIdleTimeout": 2592000,
   "refreshTokenMaxReuse": 0,
   "revokeRefreshToken": true,
-
   "defaultSignatureAlgorithm": "RS256",
   "passwordPolicy": "length(14) and digits(1) and lowerCase(1) and upperCase(1) and specialChars(1) and notUsername(1)",
-
   "clients": [
     {
       "clientId": "dsh-single-user",
@@ -44,26 +39,23 @@
       "publicClient": false,
       "clientAuthenticatorType": "client-secret",
       "secret": "${OIDC_CLIENT_SECRET}",
-
       "standardFlowEnabled": true,
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": false,
-
-      "redirectUris": ["${OIDC_REDIRECT_URI}"],
+      "redirectUris": [
+        "${OIDC_REDIRECT_URI}"
+      ],
       "webOrigins": [],
       "rootUrl": "",
       "baseUrl": "/",
-
       "attributes": {
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "${OIDC_POST_LOGOUT_REDIRECT_URI}",
         "backchannel.logout.session.required": "false",
         "frontchannel.logout.session.required": "false"
       },
-
       "fullScopeAllowed": false,
-
       "protocolMappers": [
         {
           "name": "aud-dsh-single-user",
@@ -92,12 +84,16 @@
           }
         }
       ],
-
-      "defaultClientScopes": ["basic", "profile", "email", "roles", "groups"],
+      "defaultClientScopes": [
+        "basic",
+        "profile",
+        "email",
+        "roles",
+        "groups"
+      ],
       "optionalClientScopes": []
     }
   ],
-
   "clientScopes": [
     {
       "name": "groups",
@@ -124,11 +120,12 @@
       ]
     }
   ],
-
   "groups": [
-    { "name": "dsh-users", "path": "/dsh-users" }
+    {
+      "name": "dsh-users",
+      "path": "/dsh-users"
+    }
   ],
-
   "roles": {
     "realm": [
       {
@@ -139,7 +136,6 @@
       }
     ]
   },
-
   "browserSecurityHeaders": {
     "contentSecurityPolicy": "frame-src 'self'; frame-ancestors 'self'; object-src 'none';",
     "xContentTypeOptions": "nosniff",
@@ -148,10 +144,12 @@
     "strictTransportSecurity": "max-age=31536000; includeSubDomains",
     "referrerPolicy": "no-referrer"
   },
-
   "smtpServer": {},
   "eventsEnabled": true,
   "eventsExpiration": 604800,
   "adminEventsEnabled": true,
-  "adminEventsDetailsEnabled": true
+  "adminEventsDetailsEnabled": true,
+  "attributes": {
+    "CreateDefaultClientScopes": "true"
+  }
 }

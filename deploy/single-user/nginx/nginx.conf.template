@@ -112,6 +112,17 @@ http {
         http2 on;
         server_name ${DSH_HOSTNAME};
 
+        # The container listens on 8443 while the owner reaches 443 (Docker maps
+        # 443->8443). With the default `port_in_redirect on`, nginx turns a
+        # relative redirect such as `return 302 /oauth2/start` into an absolute
+        # URL carrying the INTERNAL port:
+        #     https://dsh.local:8443/oauth2/start   <-- wrong, and 8443 is Keycloak
+        # The browser then lands on Keycloak's port with an nginx path and gets
+        # "Page not found". Verified on nginx 1.26.3: with this off the redirect
+        # is `https://dsh.local/oauth2/start`. Any internal-vs-external port
+        # mapping needs this.
+        port_in_redirect off;
+
         # --- TLS ---------------------------------------------------------
         ssl_certificate     /etc/nginx/tls/fullchain.pem;
         ssl_certificate_key /etc/nginx/tls/privkey.pem;
@@ -143,7 +154,7 @@ http {
         # line, so the value is absent from this file, from Git and from the
         # environment. Caveat: `nginx -T` prints the include, so that command is
         # only for someone who already holds the secret.
-        include /etc/nginx/dsh/gateway-secret.conf;
+        include /run/dsh/gateway-secret.conf;
 
         # --- proxy header hygiene ---------------------------------------
         # These LIVE IN A FILE, not here, and are included by every proxying
@@ -153,7 +164,7 @@ http {
         # needed. The include makes the clears unconditional.
         #
         # Consequence for reviewers: a location that proxies upstream MUST have
-        # `include /etc/nginx/dsh/proxy-hygiene.conf;`. deploy/tests/ enforces it.
+        # `include /etc/nginx/proxy-hygiene.conf;`. deploy/tests/ enforces it.
         #
         # This block intentionally sets no proxy_set_header itself. Any directive
         # here would be inherited by locations that set none, and then silently
@@ -169,7 +180,7 @@ http {
 
             # Hygiene first, then the location-specific values. Order matters for
             # readability only; nginx applies one value per header name.
-            include /etc/nginx/dsh/proxy-hygiene.conf;
+            include /etc/nginx/proxy-hygiene.conf;
 
             proxy_set_header Content-Length "";
             # oauth2-proxy builds its redirect URIs from this authority, so it
@@ -191,7 +202,7 @@ http {
             limit_req zone=login_limit burst=20 nodelay;
             proxy_pass http://oauth2_proxy;
 
-            include /etc/nginx/dsh/proxy-hygiene.conf;
+            include /etc/nginx/proxy-hygiene.conf;
 
             proxy_set_header Host $host;
         }
@@ -210,7 +221,7 @@ http {
 
             # Hygiene first: this is what stops a client-smuggled Authorization,
             # X-Forwarded-User or X-Auth-Request-Email from reaching the gateway.
-            include /etc/nginx/dsh/proxy-hygiene.conf;
+            include /etc/nginx/proxy-hygiene.conf;
 
             # Then the identity values we obtained ourselves.
             proxy_set_header X-DSH-Gateway-Secret $dsh_gateway_secret;
@@ -252,7 +263,7 @@ http {
             return 200 "ok\n";
         }
 
-        access_log /var/log/nginx/dsh-access.log dsh_safe;
-        error_log  /var/log/nginx/dsh-error.log warn;
+        access_log /dev/stdout dsh_safe;
+        error_log  /dev/stderr warn;
     }
 }

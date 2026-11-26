@@ -195,6 +195,25 @@ Goal: prove the whole chain — browser → nginx → oauth2-proxy → Keycloak 
 | F-8 | high | realm file name `dsh-single-user-realm.json` did not match realm `personal-ai`; Keycloak refuses this and the tracked template was broken even though the local copy was renamed | fixed: `personal-ai-realm.json` + 8 stale references |
 | F-9 | high | both `env.example` files used `KEY: VALUE`, which Compose ignores silently | fixed to `KEY=VALUE`; a test now enforces it |
 | F-10 | high | the OIDC issuer was the unresolvable corporate placeholder, and containers cannot reach the Windows host as `127.0.0.1` | fixed: one shared origin `keycloak.local:8443` with TLS on Keycloak itself |
+| F-11 | high | the pinned nginx digest had one wrong hex digit (`…97c3` instead of `…97e3`), so `docker compose up -d` aborted with `not found` on activation | fixed; `check-image-digests.sh` now resolves every pin in its registry |
+| F-12 | high | `personal-ai-edge` was declared non-external in `deploy/single-user`, so Compose tried to own a network the identity project had created and refused to start with `incorrect label com.docker.compose.network` | fixed: `external: true` in both projects, guarded by a test |
+| F-13 | high | config files bind-mounted at mode 0600 were unreadable by the container user; all three services crash-looped with `EACCES` | fixed: modes corrected to 0644; a test asserts `o+r` on every mounted file |
+| F-14 | high | nginx wrote its rendered config and secret include under `/etc/nginx` while running `read_only: true` | fixed: writes moved to `/run/dsh` tmpfs; a test asserts every write path is covered by a tmpfs |
+| F-15 | medium | nginx logged to `/var/log/nginx`, unwritable under `read_only` | fixed: logs go to `/dev/stdout` and `/dev/stderr` |
+| F-16 | high | `email_domains = []` makes oauth2-proxy refuse to start: one of email_domains / authenticated_emails_file / htpasswd_file is mandatory (`pkg/validation/options.go`) | fixed: `["*"]`, the documented allow-all marker; admission stays on the group and the gateway subject |
+| F-17 | high | the nginx entrypoint treated an empty `DSH_HSTS_DIRECTIVE` as a missing required variable, so nginx could never start while HSTS was correctly off | fixed: HSTS removed from the mandatory list; ports are validated numerically instead |
+| F-18 | critical | nginx leaked its INTERNAL container port into redirects (`port_in_redirect` defaults to on), so the browser was sent to `https://dsh.local:8443/...` — port 8443 is Keycloak, which answered "Page not found" | fixed: `port_in_redirect off`; reproduced on nginx 1.26.3 |
+| F-19 | critical | the realm template supplied `clientScopes` without `attributes.CreateDefaultClientScopes=true`, so Keycloak never created `basic`, `profile`, `email`, `roles`. The client still referenced them; Keycloak logged one warning per missing scope and continued, and every login failed with `invalid_scope: Invalid scopes: openid email profile groups` — a message that lists the WHOLE scope, hiding the cause | template fixed; live realm needs `scripts/fix-missing-client-scopes.sh` |
+| F-20 | medium | PowerShell 5.1 decoded the repair script as ANSI because it had no BOM and contained an em dash, producing cascading parse errors instead of running | fixed: scripts are ASCII with a UTF-8 BOM; a test enforces it |
+| F-21 | medium | the PowerShell repair script re-tokenised `--`-prefixed kcadm arguments, failed its own session check and then reported "could not remove" a scratch realm it had never created | fixed: the repair is a bash script executed inside the container, with a scratch realm created only after the session check passes |
+| F-22 | medium | the documented run command used bash `<` redirection, which PowerShell rejects with "The '<' operator is reserved for future use" | fixed: copy-then-exec form in both the guide and the script header; a test flags any bash-only idiom in PowerShell examples |
+| F-23 | critical | the first repair run reported "present" for four scopes that did not exist and "attached" for scopes that were not attached, then verified nothing. Two causes: `kcadm get client-scopes -q name=` is ignored (the endpoint is `findAll()` with no filter), and the JSON parser flattened lines, keeping only the last object | fixed: name lookups scan the full list, parsing is line-oriented, and the script fails when the end state is wrong |
+| F-24 | high | the repair script used `awk`, which the Keycloak image (ubi9-micro) does not provide. Scopes were created, mappers and bindings were not, and the run ended in a half-repaired state that looked like progress | fixed: data is read via `kcadm --format csv --noquotes` and processed with sed/cut/grep/tr only; a test rejects awk, python3, perl and jq in executable lines |
+| F-25 | medium | CSV readers dropped line 1 assuming a header, which would lose the first real record on a build that prints none | fixed: readers skip a row only when its values read as header labels |
+| F-26 | medium | the repair script required a manual `kcadm` login; the cached token expires after 30 minutes, so a working script appeared broken on the next run | fixed: it re-authenticates from the container's own bootstrap admin credentials, discarding output so the password cannot reach a log |
+| F-27 | critical | the repair script exited silently right after "ensuring protocol mappers" with status 1 and no message: a helper ended on `[ ... ] && printf`, which returns 1 on a non-match and `set -e` aborted the script | fixed: helpers end with explicit success, grep pipelines tolerate no matches, and bare short-circuits are rejected by a test |
+| F-28 | critical | the client lookup used `sed 1d` to skip a presumed CSV header; kcadm prints none for `clients -q clientId=`, so the single matching row was discarded and the script reported `client 'dsh-single-user' not found` for a client that exists | fixed: all readers are header-agnostic and skip labels by value; a test rejects `sed 1d` anywhere |
+| F-29 | critical | every login ended in a bare `403 You do not have permission` although scopes, group claim and `sub` were correct: the ID token carried `email_verified: false`, which oauth2-proxy refuses, and the lab realm has `verifyEmail: false` with no SMTP so nothing ever set it | fixed: provisioning sets `Email verified`, documented with the reason; the check itself stays enabled |
 
 #### Local lab results (real nginx + real gateway + real DSH)
 
@@ -216,6 +235,45 @@ Goal: prove the whole chain — browser → nginx → oauth2-proxy → Keycloak 
 
 Reproduced with: `deploy/tests/e2e-local.sh` (automated, stand-in proxy) and a
 manual run against `dsh.local` / `keycloak.local` with a private CA.
+
+#### Local lab results — stack activation (2026-11-26)
+
+All three services run; OIDC discovery succeeded against the real Keycloak.
+
+| Observation | Result | Class |
+|---|---|---|
+| `gateway` start-up | `listening on 0.0.0.0:8080 -> http://harness:3080 (authorities=1, subjects=1, issuer=https://keycloak.local:8443/realms/personal-ai)` | offline |
+| `oauth2-proxy` start-up | `Performing OIDC Discovery...` then `OAuthProxy configured for Keycloak OIDC Client ID: dsh-single-user` | offline |
+| proxy cookie settings | `name:__Host-dsh_oauth2 secure:true httponly:true path:/ samesite:lax refresh:15m expiry:8h` | offline |
+| `nginx` start-up | `configuration file /run/dsh/nginx.conf test is successful` | offline |
+| published port | `127.0.0.1:443->8443/tcp` only | offline |
+| DSH `--trusted-host` applied | `POST /api` with `Host: dsh.local` → 404 (handler reached); with `Host: attacker.example` → 403 | offline |
+| DSH without cookie | `POST /api` → 401 | offline |
+| gateway without shared secret | 403 | offline |
+| network isolation | the harness container reaches `gateway:8080` but cannot resolve `nginx` | offline |
+
+What this proves: the chain starts, the issuer matches, admission config loaded,
+TLS on nginx parses, and the harness accepts its own authority while refusing a
+foreign one.
+
+What it does NOT prove: a real browser login. That is the next step and needs the
+owner at the keyboard.
+
+#### What remains before phase 1 can be called done
+
+The owner's login works. These were not exercised, and each has a defined test in
+the local plan:
+
+| # | Test | Why it still matters |
+|---|---|---|
+| 3 | `workspace-test-denied` gets 403 | proves deny-by-default, not just allow-the-owner |
+| 4 | API without a session | the UI guard and the API guard are separate paths |
+| 5 | WebSocket anonymous vs owner | streaming is a different admission route |
+| 6 | Mail MCP still works through the proxy | the integrations were never touched, but the chain changed |
+| 7 | logout ends access | DSH has no logout; both cookies must be cleared |
+| 8 | Keycloak down: fail-closed, and the session window | documents the residual risk honestly |
+| 9 | restart preserves sessions and login | volumes and secrets must survive |
+| 10 | rollback to local mode | the escape hatch must be proven, not assumed |
 
 #### What is NOT tested
 
@@ -348,7 +406,9 @@ Until every item is `VERIFIED (live)`, phase 1 is not done.
 | Local end-to-end harness | TESTED | `e2e-local.sh`: 16/16 with both identities on real nginx + gateway + DSH |
 | Local SSO lab (Phase 1B) | TESTED | real stack on `dsh.local`; see the Phase 1B table |
 | Env templates | TESTED | `check-env-templates.sh`: 19 checks, mutation-verified |
-| Real Keycloak browser login | NOT_STARTED | Part B, needs owner approval |
+| Stack activation (lab) | TESTED | three services up, OIDC discovery OK; evidence table above |
+| Real Keycloak browser login (owner) | VERIFIED (local) | 2026-11-26, first successful SSO login on the lab stack |
+| Denied-user rejection (live) | NOT_STARTED | needs a second browser session as workspace-test-denied |
 | Live VM verification | NOT_STARTED | needs corporate VM |
 | Corporate IdP availability | BLOCKED | owner must confirm whether one exists |
 | Phase 2 design | NOT_STARTED | — |
@@ -408,3 +468,48 @@ means stopping the gateway project and starting the original compose project
 again. The deployment guide spells out the exact commands and the one thing that
 is not automatically reversible: a rotated cookie secret invalidates existing
 browser sessions, which is desirable during rollback.
+
+#### First successful SSO login (2026-11-26) — VERIFIED (local)
+
+The owner completed a full browser round-trip on the lab stack:
+
+```text
+https://dsh.local/ -> Keycloak (keycloak.local:8443) -> password -> OTP enrolment
+                   -> profile completion -> https://dsh.local/oauth2/callback -> Harness
+```
+
+The ID token confirmed the intended state:
+
+```json
+{ "iss": "https://keycloak.local:8443/realms/personal-ai",
+  "aud": "dsh-single-user", "sub": "8e4875a5-...", "preferred_username": "workspace-owner",
+  "groups": ["dsh-users"], "email_verified": true }
+```
+
+Defects found and fixed on the way to this point are recorded as F-11..F-29 in
+§3. The last one is worth naming: oauth2-proxy refuses a session whose ID token
+carries `email_verified: false`, and the realm has `verifyEmail: false` with no
+SMTP, so nothing ever set it to true. The owner's account needed
+`emailVerified=true` set explicitly.
+
+#### Realm reconciliation completed (2026-11-26)
+
+The missing built-in scopes were restored on the live realm. Final state reported by
+the repair script:
+
+```text
+==> scopes currently in 'personal-ai'
+      email  basic  roles  offline_access  profile  groups  kc-admin-api
+==> ensuring protocol mappers
+      mapper: profile/preferred_username (present)
+      mapper: profile/full_name (present)
+      mapper: email/email (present)
+      mapper: email/email_verified (present)
+==> attaching scopes to 'dsh-single-user'
+    attached: basic, profile, email, roles, groups
+==> all required scopes and mappers are in place
+```
+
+The realm now satisfies what oauth2-proxy requests (`openid email profile groups`).
+Remaining before a successful login: the owner's group membership, and a first
+browser round-trip.

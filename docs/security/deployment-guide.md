@@ -273,9 +273,27 @@ In the admin console (through the tunnel):
 3. **Details → Required user actions**: add *Configure OTP* so MFA is mandatory.
 4. **Groups → Join group**: `dsh-users` (created by the realm template).
 5. **Role mapping → Assign role**: `dsh-access`.
+6. **Details → Email verified: ON.** This one is easy to miss and expensive to
+   diagnose. oauth2-proxy rejects any session whose ID token carries
+   `email_verified: false` (`providers/provider_data.go`), and the realm template
+   sets `verifyEmail: false` with no SMTP server, so nothing ever flips the flag.
+   Without it every login ends in a bare `403 You do not have permission to access
+   this resource` with no hint of the cause.
 
 MFA must be enforced by the IdP, not by this deployment. If the corporate IdP
 mandates its own MFA policy, use that and skip step 3.
+
+Setting `emailVerified` from the CLI, when the account already exists:
+
+```powershell
+docker compose -f deploy/identity/compose.yaml exec keycloak \
+  /opt/keycloak/bin/kcadm.sh update users/<user-uuid> -r personal-ai -s emailVerified=true
+```
+
+The safer alternative to forcing the flag is to configure SMTP in the realm and run
+the verification flow, so the address is proven rather than asserted. That is the
+right choice for a corporate deployment; for the single-owner lab the flag is
+acceptable because the owner typed their own address.
 
 ### 3.5 Obtain the stable subject for the allowlist
 
@@ -563,6 +581,68 @@ allowlist.
 The gateway must hold the same signing secret DSH uses. Procedure in §4.1. The
 gateway reads it from a file; the value must never appear in a log or a terminal
 transcript you keep.
+
+### Step 3c — if the realm already exists, reconcile it
+
+The tracked realm template defines a NEW installation. `IGNORE_EXISTING` (ADR-19)
+correctly refuses to overwrite a live realm, so template edits never reach one that
+already exists. This is not a bug, but it means a realm created from an earlier
+template can silently lack pieces the client expects.
+
+The failure looks like an OIDC problem and is a missing-scope problem. Symptom:
+
+```text
+error=invalid_scope
+error_description=Invalid scopes: openid email profile groups
+```
+
+Keycloak prints the WHOLE requested scope, not the rejected parts, so `groups`
+looks guilty while the missing ones are `basic`, `profile`, `email`, `roles`.
+
+Check the live realm, never the file:
+
+```powershell
+docker compose -f deploy/identity/compose.yaml exec keycloak /opt/keycloak/bin/kcadm.sh get client-scopes -r personal-ai --fields name
+```
+
+A healthy realm lists at least `basic`, `email`, `profile`, `roles`, plus `groups`.
+If built-ins are missing, restore them by copying Keycloak's own definitions:
+
+```powershell
+# PowerShell reserves `<` for future use, so the script is copied in and run.
+docker compose -f deploy/identity/compose.yaml cp deploy/identity/scripts/fix-missing-client-scopes.sh keycloak:/tmp/fix.sh
+docker compose -f deploy/identity/compose.yaml exec keycloak sh /tmp/fix.sh
+```
+
+From bash, WSL or Git Bash the pipe form also works:
+`exec -T keycloak sh -s < deploy/identity/scripts/fix-missing-client-scopes.sh`
+
+It creates a scratch realm to obtain the canonical mapper sets, imports the missing
+scopes into `personal-ai`, attaches them to the client, and deletes only the scratch
+realm. It touches no users, groups, MFA or other clients.
+
+Then confirm what the client actually carries:
+
+```powershell
+docker compose -f deploy/identity/compose.yaml exec keycloak /opt/keycloak/bin/kcadm.sh get clients/<client-uuid>/default-client-scopes -r personal-ai --fields name
+```
+
+### Step 3b — verify image digests before pulling
+
+Every image is pinned by digest, and a single wrong character fails the pull with
+`not found` at the worst possible moment. Check the pins resolve first:
+
+```powershell
+bash ./deploy/tests/check-image-digests.sh
+```
+
+Expected: `10 passed, 0 failed`. If one fails, do not retry blindly — the digest
+in the compose file does not exist, and no amount of `docker compose up` will
+fix it. Compare it against the registry:
+
+```powershell
+docker manifest inspect nginx:1.30.7-alpine | Select-String digest
+```
 
 ### Step 4 — start the stack
 

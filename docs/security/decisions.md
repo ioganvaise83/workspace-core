@@ -494,3 +494,421 @@ running installation behind it. `deploy/single-user` stays a single compose file
 survive the preparation", not "every project gets a lab variant".
 
 **Revisit never.**
+
+---
+
+## ADR-22 — `email_domains = ["*"]` is mandatory plumbing, not an admission rule
+
+**Status:** Accepted (corrects a design error found at activation)
+
+**Context.** Phase 1B removed `authenticated_emails_file` because it matches the
+email address, not the `sub` (ADR-18), and left `email_domains` empty. oauth2-proxy
+then refused to start: `pkg/validation/options.go` requires at least one of
+`email_domains`, `authenticated_emails_file` or `htpasswd_file`, with the message
+*"missing setting for email validation"*. The proxy crash-looped.
+
+**Decision.** Set `email_domains = ["*"]`. Verified in `pkg/validator.go`: a
+literal `"*"` sets `allowAll = true` and skips domain matching entirely, so it
+admits nobody by email — it only satisfies the start-up requirement. Admission
+remains: `allowed_groups = ["dsh-users"]` at the proxy, and
+`GATEWAY_ALLOWED_SUBJECTS` at the gateway.
+
+The tempting alternatives are worse. A concrete corporate domain would look
+tighter while being misleading: it denies nobody who matters and breaks legitimate
+users whose email lives elsewhere.
+
+**Consequences.** The config contains a wildcard that a reviewer will notice, so
+the reason is written next to it in the file and repeated here. Two tests fail if
+it is changed to a concrete domain or removed.
+
+**Revisit if** upstream makes the email setting optional for group-only admission.
+
+## ADR-23 — An empty HSTS directive is a valid state, never a missing variable
+
+**Status:** Accepted
+
+**Context.** The nginx entrypoint validated required variables by testing for
+non-empty values, and `DSH_HSTS_DIRECTIVE` was in that list. Since HSTS is
+deliberately off until HTTPS is verified, the correct configuration made the
+container refuse to start: *"required variable DSH_HSTS_DIRECTIVE is empty"*. The
+check rejected the safe state it was meant to protect.
+
+**Decision.** Remove HSTS from the mandatory list. An empty value renders as a
+blank line, which nginx accepts, so "not configured" and "deliberately off" behave
+the same. In its place the entrypoint validates that both port variables are
+numeric, so a typo produces a clear message rather than an nginx port error.
+
+**Consequences.** Enabling HSTS later is a one-line change with no other effect,
+and its absence can never block start-up.
+
+**Revisit never.**
+
+---
+
+## ADR-24 — `port_in_redirect off` whenever the published port differs from the listen port
+
+**Status:** Accepted (critical fix, reproduced on nginx 1.26.3)
+
+**Context.** The nginx container listens on 8443, and Docker publishes it as 443.
+nginx's `port_in_redirect` defaults to `on`, which makes it rewrite a *relative*
+redirect into an absolute URL that includes the port it listens on:
+
+```text
+return 302 /oauth2/start?rd=...
+   -> Location: https://dsh.local:8443/oauth2/start?rd=...
+```
+
+The browser follows that to port 8443 — which is Keycloak, not nginx — and
+Keycloak answers "We are sorry... Page not found" because the path belongs to the
+other service. The failure looks like an OIDC problem and is actually a port
+rewrite.
+
+Reproduced in isolation: with the directive absent, nginx emitted
+`https://dsh.local:18443/target`; with it, `https://dsh.local/target`.
+
+**Decision.** Set `port_in_redirect off` in the HTTPS server block. This is
+required for any deployment where the published port differs from the listen port,
+which is the normal case behind a proxy or a port mapping.
+
+**Consequences.** Redirects carry only the authority the browser used, which is
+also what the DSH cookie binding and the OIDC redirect URI expect. A test fails if
+the directive is removed.
+
+**Revisit never**; it is a correctness requirement, not a preference.
+
+---
+
+## ADR-25 — A realm template that ships `clientScopes` must request the built-ins
+
+**Status:** Accepted (critical fix)
+
+**Context.** Keycloak creates its built-in client scopes (`basic`, `profile`,
+`email`, `roles`, …) only when the imported representation has no `clientScopes`
+array, or when the realm attribute `CreateDefaultClientScopes` is `"true"`
+(`RealmManager.isCreateDefaultClientScopes`). Our template supplied a `clientScopes`
+array for the custom `groups` scope and did not set the attribute, so none of the
+built-ins were created.
+
+The client still declared all five as its default scopes. Keycloak's import then
+logged one warning per missing scope — `"Referenced client scope 'profile' doesn't
+exist"` — and continued. The realm came up looking healthy, the Admin Console showed
+no error, and only the login failed:
+
+```text
+error=invalid_scope
+error_description=Invalid scopes: openid email profile groups
+```
+
+That message prints the **whole** requested scope, not the rejected part
+(`AuthorizationEndpointChecker`: `"Invalid scopes: " + request.getScope()`), so it
+suggested everything was wrong while in fact `groups` existed and only the
+built-ins were absent.
+
+**Decision.** Set `attributes.CreateDefaultClientScopes = "true"` in the template,
+and keep a test that fails if a template ships `clientScopes` without it. For realms
+already created, `deploy/identity/scripts/fix-missing-client-scopes.sh` restores
+the missing scopes by copying Keycloak's own definitions from a throwaway realm —
+hand-written mappers drift (the `profile` scope alone carries fourteen) and a wrong
+mapper yields a token without the needed claim.
+
+**Consequences.** A new realm import is complete. An existing realm needs the
+repair script once, because `IGNORE_EXISTING` correctly refuses to overwrite it.
+
+**Revisit never.** This is a property of Keycloak's import, not a preference.
+
+## ADR-26 — Realm template changes never reach an existing realm; that is by design
+
+**Status:** Accepted
+
+**Context.** Three separate defects in this phase (missing default scopes, the
+`groups` claim format, the redirect URI) had the same shape: the tracked template
+was correct, the running realm differed, and nothing reported the divergence. This
+is a direct consequence of ADR-19: the import strategy must not overwrite a live
+realm, so template edits are inert for an installation that already exists.
+
+**Decision.** Treat the template as the definition of a NEW installation, never as
+a migration mechanism. Every change to it gets a matching operational step in the
+deployment guide and, where the API allows it, a small repair script under
+`deploy/identity/scripts/`. Verification is always against the live realm through
+`kcadm`, not against the file.
+
+**Consequences.** Two artefacts to keep in step: the template and the repair
+script. Accepted, because the alternative is auto-overwriting realms, which
+destroys users and MFA.
+
+**Revisit if** Keycloak ships declarative realm reconciliation.
+
+---
+
+## ADR-27 — PowerShell scripts in this repository are ASCII with a UTF-8 BOM
+
+**Status:** Accepted
+
+**Context.** A repair script failed to run on Windows with cascading parser
+errors — `Непредвиденная лексема`, `В строке отсутствует завершающий символ` —
+because PowerShell 5.1 decodes a `.ps1` without a BOM using the local ANSI code
+page. Two em dashes in comments became mojibake that broke string literals, and the
+failure pointed at unrelated lines. Diagnosing that costs more than the defect.
+
+**Decision.** Every `.ps1` file here is pure ASCII with a UTF-8 BOM. Comments use
+hyphens, not typographic dashes. A test reads the bytes and fails on a missing BOM
+or any non-ASCII byte after it.
+
+**Consequences.** No typographic punctuation in PowerShell comments — a small loss
+for a whole class of Windows failure removed. Human-readable markdown keeps its
+punctuation; only scripts are constrained.
+
+**Revisit never** unless the repository drops Windows PowerShell 5.1 support.
+
+---
+
+## ADR-28 — Operational commands must be verified in the shell the owner uses
+
+**Status:** Accepted
+
+**Context.** The owner works in Windows PowerShell. Four documented commands in
+this project failed there for shell-syntax reasons, not for real problems:
+
+| Idiom | PowerShell behaviour |
+|---|---|
+| `Resolve-DnsName a, b` | a comma is an argument list in bash, a syntax error here |
+| `sh -s < file` | `The '<' operator is reserved for future use` |
+| heredoc `<<EOF` | not supported before PowerShell 7 |
+| `--`-prefixed arguments through a helper function | re-tokenised, so the call silently changed shape |
+
+Each failure looked like a defect in the deployment rather than in the
+documentation, which is the expensive kind of wrong: the owner cannot tell whether
+their system or the instructions are broken.
+
+**Decision.** Every command in `docs/` and in script headers must be runnable in
+Windows PowerShell 5.1 unless the text explicitly says "from bash". Prefer
+copy-then-exec over redirection, and explicit `-Command` arguments over heredocs.
+A test scans the guide and the repair script for the redirection idiom without a
+bash caveat.
+
+**Consequences.** Slightly more verbose instructions. In exchange, a command either
+works or fails for a reason the owner can act on.
+
+**Revisit never** while the deployment target is Windows.
+
+---
+
+## ADR-29 — Verification must come from the server, never from the script's own calls
+
+**Status:** Accepted (critical fix)
+
+**Context.** A repair run printed `present: basic`, `present: profile`, `present:
+email`, `present: roles` and `attached: basic` … `attached: groups`, then finished
+with "Done". The realm had not changed at all. Two independent bugs combined:
+
+1. The lookup used `kcadm get client-scopes -q name=X`. The admin endpoint is
+   `ClientScopesResource.findAll()` and takes **no** query parameters, so the filter
+   was silently ignored and every scope was returned. A check for `"id"` anywhere in
+   that output therefore always succeeded.
+2. The JSON parser joined all lines before splitting objects. With one field per
+   line, that put several objects on one line and a line-oriented reader kept only
+   the last, so a scope present in the realm appeared absent.
+
+Neither bug was visible in the output: the script reported the state it believed,
+not the state the server held.
+
+**Decision.** Two rules for operational scripts here:
+
+1. **Verify against the server at the end.** After changing anything, re-read the
+   authoritative collection and exit non-zero if the intended state is not there.
+   The final check must not reuse the same helper that performed the change.
+2. **Never trust a convenience filter.** If the endpoint does not document the
+   parameter, assume it is ignored. Read the full collection and match exactly.
+
+**Consequences.** Slightly more output and a second round-trip. In exchange, a
+script either achieves the state or fails loudly, instead of reporting work it did
+not do. Tests assert both the final verification and the absence of unsupported
+filters.
+
+**Revisit never.** A silent "success" is worse than an error, because it stops the
+owner from looking.
+
+---
+
+## ADR-30 — Repair scripts must run with the image's own tools, not the host's
+
+**Status:** Accepted (critical fix)
+
+**Context.** The scope-repair script was developed against a normal Linux shell and
+used `awk`. Run inside the Keycloak container it failed on every lookup:
+
+```text
+/tmp/fix.sh: line 101: awk: command not found
+Created new client-scope with id '...'      <- scopes were created
+==> ensuring protocol mappers                <- mappers and bindings were not
+```
+
+The image is `ubi9-micro`: a JVM, busybox-style `sh`, and very little else. No
+`awk`, no `python3`, no `jq`, no `perl`. The result was worse than a clean failure
+because it created four scopes and then stopped: the realm was half-repaired, which
+looks like progress.
+
+Three consecutive versions of this script had the same root cause — assuming tools
+the runtime does not have (python3, then awk), and assuming an API behaviour the
+endpoint does not have (`-q name=`).
+
+**Decision.** Operationally, a script that runs inside a container may only use
+tools that image is known to ship. Here that is `sh`, `sed`, `cut`, `grep`, `tr`
+and `kcadm` itself. Data is taken via `kcadm --format csv --noquotes`, which is
+plain text, so no JSON parser is needed at all. A test parses the script and fails
+on `awk`, `python3`, `perl` or `jq` in any executable line.
+
+**Consequences.** Slightly more verbose data handling. In exchange, the script's
+dependencies are a documented, tested set rather than whatever the author's machine
+happened to have.
+
+**Revisit never** while the deployment uses this image. If a future image ships a
+fuller userland, relaxing this is a deliberate decision with a test change.
+
+---
+
+## ADR-31 — Never drop the first CSV row on faith
+
+**Status:** Accepted
+
+**Context.** A reader stripped the first line of `kcadm --format csv` output,
+assuming it was always a header. Whether kcadm emits a header depends on the build
+and the endpoint, so on a build that does not, that line is the first real record —
+silently lost.
+
+**Decision.** Readers are header-agnostic: they compare field values and skip a line
+only when the values read as header labels (for example an `id` column equal to the
+literal `id`). No reader removes line 1 unconditionally.
+
+**Consequences.** One extra comparison per line, and correctness regardless of the
+build's header behaviour. The alternative fails in the worst way: a scope that
+exists looks absent, so the script tries to create a duplicate or reports a state
+it did not verify.
+
+**Revisit never.**
+
+---
+
+## ADR-32 — A repair script authenticates itself from the container's own environment
+
+**Status:** Accepted
+
+**Context.** The scope-repair script required a manual `kcadm config credentials`
+first. kcadm caches a token that expires after 30 minutes, so the same script that
+worked an hour earlier refused to run — and the failure looked like a broken
+script, not an expired session. Requiring a hand-typed login before every run also
+invites pasting the admin password into a shell where it is captured by history.
+
+**Decision.** The container already holds `KC_BOOTSTRAP_ADMIN_USERNAME` and
+`KCRAW_BOOTSTRAP_ADMIN_PASSWORD`, supplied by compose from `deploy/identity/.env`.
+The script uses them to re-authenticate when its session is gone, person and password
+passed only as arguments to `kcadm`, with stdout and stderr discarded so nothing can
+land in a log. If they are absent, it fails with the exact command to run.
+
+**Consequences.** The script is self-sufficient and idempotent across time. The
+admin password exists inside the container's environment, which it already did — the
+script does not widen that exposure, and a test asserts the password never reaches a
+diagnostic or an unredirected command.
+
+**Revisit if** the admin account is rotated to something the container is not given,
+at which point the manual path documented in the header applies again.
+
+---
+
+## ADR-33 — A `set -e` script must not end a helper on a failing test
+
+**Status:** Accepted (critical fix)
+
+**Context.** The repair script stopped mid-run with no message at all:
+
+```text
+==> ensuring protocol mappers
+(exit 1, nothing else)
+```
+
+The cause was in a helper whose pipeline ended with `[ "$name" = "$1" ] && printf
+...`. When the last row did not match, that command returned 1, and `set -e` ended
+the script. A silent exit between two log lines is the worst failure shape: it looks
+like a hang, a truncation, or an infrastructure problem, and it gives the owner
+nothing to act on.
+
+**Decision.** Three rules for scripts running with `set -e` here:
+
+1. A helper that produces a filtered list ends with an explicit `return 0`.
+2. Grep pipelines that may legitimately match nothing end with `|| true`.
+3. A bare `[ ... ] && action` statement never appears outside an `if`; the `if`
+   consumes the status, a bare statement propagates it.
+
+A test parses the script and fails on a violating pattern, and the test itself was
+narrowed once: it first flagged `if [ ] && [ ]`, which is safe, and would have
+taught a future reader to disable it.
+
+**Consequences.** Slightly more verbose conditions. In exchange, a failure either
+reports itself or does not happen, and a partial run cannot look like a silent hang.
+
+**Revisit never.**
+
+---
+
+## ADR-34 — Header assumptions are banned; label detection is by value
+
+**Status:** Accepted (supersedes the narrower rule in ADR-31)
+
+**Context.** ADR-31 said a reader must not drop line 1 assuming a header. The rule
+was applied to the scope readers but not to the client lookup, which still began
+with `sed 1d`. For `clients -q clientId=...` kcadm returns a single row and no
+header, so that line removed the only match:
+
+```text
+==> attaching scopes to 'dsh-single-user'
+fix-scopes: fatal: client 'dsh-single-user' not found in realm 'personal-ai'
+```
+
+The client existed; the lookup had deleted it.
+
+**Decision.** No reader in an operational script may remove line 1. A header row is
+recognised by its values — an `id` column reading `id`, a `name` column reading
+`name` — and skipped on that basis alone. Every CSV reader in the script follows this,
+and a test rejects `sed 1d` outright.
+
+**Consequences.** One extra comparison per row, and lookups behave the same whether
+or not the build prints a header. The narrower earlier rule is superseded: a
+per-reader exception is what let this class of bug survive.
+
+**Revisit never.**
+
+---
+
+## ADR-35 — A token claim can block a login even when every policy looks right
+
+**Status:** Accepted (found during the first real login)
+
+**Context.** The first successful SSO attempt ended in a bare
+`403 You do not have permission to access this resource`. Every control appeared
+correct: the client had the right scopes, the group claim carried `dsh-users`, `sub`
+matched the allowlist, and TLS and the issuer agreed. The ID token showed why:
+
+```json
+{ "groups": ["dsh-users"], "email_verified": false }
+```
+
+oauth2-proxy refuses a session whose ID token says the email is unverified
+(`providers/provider_data.go`, `ErrEmailNotVerified`). The realm template sets
+`verifyEmail: false` and configures no SMTP, so nothing ever set the flag, and the
+failure surfaced as a generic permission error with no mention of email.
+
+**Decision.** Two changes:
+
+1. Provisioning a user now sets `Email verified` on, and the deployment guide says
+   why. For a corporate IdP this is unnecessary — the IdP asserts it — but a
+   self-hosted lab realm with no SMTP must set it deliberately.
+2. Do not "fix" this with `insecure_oidc_allow_unverified_email`. That disables the
+   check for every user and turns a real signal into silence. Marking the account
+   verified is narrower and keeps the check meaningful.
+
+**Consequences.** One more step when creating a user, and a documented reason so it
+is not skipped. The general lesson is recorded too: a 403 from the proxy is not
+always about the group gate — read the token before changing configuration.
+
+**Revisit if** the lab realm gains SMTP and real verification, at which point the
+flag is set by the flow rather than by hand.

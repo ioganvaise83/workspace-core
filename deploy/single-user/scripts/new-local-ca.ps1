@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Create a local CA and TLS certificates for the local SSO lab.
 

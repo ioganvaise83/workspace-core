@@ -83,10 +83,15 @@ esac
 # No domain-wide admission anywhere in the oauth2-proxy config.
 O2P="$SINGLE_DIR/oauth2-proxy/oauth2-proxy.cfg"
 if [ -f "$O2P" ]; then
-  if grep -qE '^email_domains[[:space:]]*=[[:space:]]*\[[^]]' "$O2P"; then
-    fail 'oauth2-proxy admits by email domain'
+  # oauth2-proxy REQUIRES an email setting at start-up (pkg/validation/options.go),
+  # so an empty list is not an option. `["*"]` is the documented allow-all marker
+  # and is not an admission rule: the group gate and the gateway subject check are.
+  if grep -qE '^email_domains[[:space:]]*=[[:space:]]*\["\*"\]' "$O2P"; then
+    pass 'email admission is the allow-all marker, not a domain'
+  elif grep -qE '^email_domains[[:space:]]*=[[:space:]]*\[[^]]' "$O2P"; then
+    fail 'oauth2-proxy admits by a concrete email domain'
   else
-    pass 'no email-domain admission in oauth2-proxy'
+    fail 'email_domains is unset: oauth2-proxy will refuse to start'
   fi
 else
   fail 'oauth2-proxy.cfg not found; cannot check admission rules'

@@ -429,10 +429,10 @@ if grep -q 'OIDC_ISSUER_URL\|oidc_issuer_url' "$SINGLE/env.example"; then
 else
   fail 'the OIDC issuer is hard-coded'
 fi
-if grep -q 'email_domains = \[\]' "$SINGLE/oauth2-proxy/oauth2-proxy.cfg"; then
-  pass 'no email-domain admission (ADR-4)'
+if grep -qE '^email_domains[[:space:]]*=[[:space:]]*\["\*"\]' "$SINGLE/oauth2-proxy/oauth2-proxy.cfg"; then
+  pass 'email admission is the allow-all marker, not a domain (ADR-4/ADR-18)'
 else
-  fail 'email-domain admission may be enabled'
+  fail 'email_domains is not the allow-all marker: oauth2-proxy either refuses to start or admits by domain'
 fi
 if grep -q 'authenticated_emails_file' "$SINGLE/oauth2-proxy/oauth2-proxy.cfg"; then
   pass 'subject allowlist is wired into oauth2-proxy'
